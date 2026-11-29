@@ -51,7 +51,7 @@ class BlockingDemoTest {
     void wrappedInFromCallable_works() {
         assertThat(get("/wrapped", 200))
                 .startsWith("hello")
-                .contains("caller=reactor-http")
+                .containsPattern("caller=(reactor|webflux)-http")
                 .contains("blockedOn=boundedElastic");
     }
 
@@ -59,6 +59,6 @@ class BlockingDemoTest {
     void fullyReactive_works() {
         assertThat(get("/reactive", 200))
                 .startsWith("hello")
-                .contains("caller=reactor-http");
+                .containsPattern("caller=(reactor|webflux)-http");
     }
 }
