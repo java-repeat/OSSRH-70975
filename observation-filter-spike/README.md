@@ -2,7 +2,7 @@
 
 Can an `ObservationPredicate` keep chosen URLs (health checks, scrapes, internal pings) out
 of HTTP server observations on both servlet and WebFlux? This spike answers that with code
-reading, the upstream issue history and 28 tests against real servers.
+reading, the upstream issue history and 36 tests against real servers.
 
 Verified against Spring Boot 4.2.0, Spring Framework 7.1.0, Spring Security 7.2.0,
 Micrometer 1.18.0, Micrometer Tracing 1.8.0, OpenTelemetry SDK 1.68.0, Tomcat 11.0.27 and
@@ -41,21 +41,107 @@ Reactor Netty 1.4.0. GitHub issue states were checked on 2026-12-10.
    route tag (S5). That tag is more precise than a raw path. Nothing depends on Micrometer's
    no-op semantics, which changed in Micrometer 1.16.0 and were reverted in 1.16.4.
 
-4. **What to ship:**
+4. **To drop every observation of an actuator request, use predicates with a request
+   marker.** That means Spring Security, database calls and REST calls made by health
+   indicators, metrics included (see [the next section](#goal-no-observations-at-all-for-actuator-requests)):
+   - A filter marks the excluded request.
+   - Context-propagation carries the mark wherever the observation context goes.
+   - One predicate drops every observation made while the mark is present.
+
+   It left nothing behind on servlet (main and management port) and on WebFlux with
+   `spring.reactor.context-propagation=auto` (U1–U6).
+
+5. **What to ship:**
    - Path patterns, shared by both stacks.
-   - Sampler mode for traces.
-   - Optionally, a `MeterFilter` helper for metrics.
+   - The request marker with its predicate, for "no observations".
+   - Optionally, sampler mode for "no traces, keep metrics".
 
-   Keep the predicate mode only as an opt-in for "skip the observation entirely", with the
-   Spring Security guard and its documented gaps.
-
-5. **Where to put it:** in its own auto-configuration, with its own property prefix (not
+6. **Where to put it:** in its own auto-configuration, with its own property prefix (not
    `aws.otel.*` and not `management.observations.*`). It can then be moved out of this
    AWS starter, or deleted if Boot ships [spring-boot#34801].
 
 If the goal is only "no actuator traces" and losing Spring Security spans everywhere is
 acceptable, there is a no-code option. Run actuator on `management.server.port` and set
 `management.observations.enable.spring.security=false` (test P12).
+
+## Goal: no observations at all for actuator requests
+
+The goal: an actuator request makes no observation at all. That covers the HTTP server
+observation, Spring Security's, and whatever health indicators do: database calls and
+REST calls. Metrics go too.
+
+The test app's health check does all of these. Without exclusion it makes 7 observations
+in one trace: the server, 4 for Spring Security, `jdbc.query` and `http.client.requests`.
+The database call is an observation made on the calling thread, the way
+datasource-micrometer does it. The REST calls go through Boot's instrumented `RestClient`
+and `WebClient`.
+
+### The predicate options
+
+| Option | How it decides | Servlet | WebFlux (`auto`) | Management port | Other disabled observations |
+|---|---|---|---|---|---|
+| Path predicate alone | path of the server observation | everything except the server observation leaks, as orphan traces (P2) | same | nothing excluded | unaffected |
+| Plus a guard for `spring.security.*` children | parent is the shared no-op | `jdbc.query` and `http.client.requests` leak | same, plus the `WebClient` call | not covered | unaffected |
+| Plus a guard for all children (`*`) | parent is the shared no-op | none leak | none leak | **everything leaks**: no server observation, so no no-op parent | **drops C in A → B → C** (P9): the no-op is a singleton, so it can't say why it was skipped |
+| **Request marker** (suppress mode) | a mark set by a filter and carried by context-propagation | **none leak**, error dispatch included | **none leak** | **none leak** | unaffected: only marked requests are touched |
+
+Two options came up and were not built:
+
+- **Treating a no-op at the root of the thread's scope stack as "excluded".** It is just
+  as ambiguous as the `*` guard, and finds nothing on WebFlux without `auto`.
+- **Reading the request from `RequestContextHolder`.** It works on the servlet request
+  thread only. It also misses the management port, where Boot does not register
+  `RequestContextFilter`.
+
+### How the request marker works
+
+- [`ObservationSuppression`](src/main/java/spike/ObservationSuppression.java) is a
+  `ThreadLocal` mark. It is registered as a context-propagation `ThreadLocalAccessor`, so
+  it travels wherever Micrometer's current observation travels.
+- [`SuppressedObservationPredicate`](src/main/java/spike/SuppressedObservationPredicate.java)
+  returns `false` while the mark is set. It ignores names and parents, so it does not
+  depend on when each library sets its parent (Spring Security and `WebClient` on WebFlux
+  set it after the predicates run).
+- **Servlet:** [`ObservationSuppressionFilter`](src/main/java/spike/ObservationSuppressionFilter.java)
+  at `HIGHEST_PRECEDENCE` sets the mark before `ServerHttpObservationFilter` runs, so the
+  server observation is suppressed too. It also runs for ERROR dispatches, judged by the
+  original URI, because Spring Security observes those and the observation filter does
+  not. [`SuppressManagementContextConfiguration`](src/main/java/spike/SuppressManagementContextConfiguration.java)
+  registers the same filter in the management child context.
+- **WebFlux:** the server observation is made before any `WebFilter`, so
+  `ReactivePathExclusionPredicate` handles that one.
+  [`ObservationSuppressionWebFilter`](src/main/java/spike/ObservationSuppressionWebFilter.java)
+  writes the mark into the Reactor context, ahead of Spring Security.
+
+### Results
+
+| # | Scenario | Result |
+|---|---|---|
+| U1 | Servlet `GET /actuator/health` | **0 observations, 0 spans**, no `http.server.requests` timer; `/hello` still one full trace |
+| U2 | Servlet, excluded endpoint that throws (ERROR dispatch) | 0 observations |
+| U3 | Servlet, separate management port | 0 observations |
+| U4 | Servlet, health indicator that runs work on Boot's task executor | leaks (`async.work`) unless `spring.task.execution.propagate-context=true`; then 0 |
+| U5 | WebFlux with `spring.reactor.context-propagation=auto` | **0 observations**: Spring Security, the blocking indicator on `boundedElastic`, and `WebClient` |
+| U6 | WebFlux with the default `limited` | everything except the server observation leaks, as 4 orphan traces: predicates cannot read the Reactor context |
+
+### What it needs, and what is left
+
+- **WebFlux needs `spring.reactor.context-propagation=auto`.** No predicate can do this on
+  WebFlux in `limited` mode (U6). `auto` is a JVM-wide Reactor hook and costs something on
+  every operator; this was not measured.
+- **Work handed to another thread needs context propagation.** Set
+  `spring.task.execution.propagate-context=true` for Boot's executor, and use
+  `ContextPropagatingTaskDecorator` or `ContextSnapshot` for your own executors (U4).
+- **OpenTelemetry API spans are not observations.** This repository's AWS SDK spans are
+  made that way, so they still escape. Because the mark is precise, the starter's AWS
+  interceptor could check `ObservationSuppression.isActive()` and skip; this is untested.
+- **WebFlux management port:** not tested.
+- **A mark that leaks would silently suppress unrelated observations.** The filters
+  restore the previous value in `finally`, and context-propagation restores values around
+  each hop, but it stays a risk to keep covered by tests.
+- **The other path-matching risks still apply:** prefix boundaries, crafted paths, and
+  only the raw path being known. They are handled the same way, by `PathExclusions`.
+- **Cost:** one `ThreadLocal` read per observation, and one path check per request.
 
 ## How it works, and why children are the hard part
 
@@ -162,8 +248,9 @@ Sampler mode only:
   the child guard, limited to name prefixes.
 - [`PathExclusionConfiguration`](src/main/java/spike/PathExclusionConfiguration.java) wires
   it up. Properties (spike names): `spike.observations.exclude-paths`,
-  `spike.observations.mode` (`predicate` or `sampler`) and
+  `spike.observations.mode` (`predicate`, `suppress` or `sampler`) and
   `spike.observations.suppress-children-of-skipped`.
+- Suppress mode: see [How the request marker works](#how-the-request-marker-works).
 
 Two things would help upstream; both are suggestions, and nothing has been posted:
 

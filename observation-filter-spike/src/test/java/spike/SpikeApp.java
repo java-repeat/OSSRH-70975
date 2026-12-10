@@ -28,7 +28,7 @@ import org.springframework.web.bind.annotation.RestController;
  */
 @SpringBootConfiguration
 @EnableAutoConfiguration
-@Import(PathExclusionConfiguration.class)
+@Import({ PathExclusionConfiguration.class, HealthIndicators.class })
 class SpikeApp {
 
 	@Bean
@@ -97,6 +97,11 @@ class SpikeApp {
 		WorkController(ObservationRegistry registry, OpenTelemetry openTelemetry) {
 			this.registry = registry;
 			this.openTelemetry = openTelemetry;
+		}
+
+		@GetMapping("/internal/fail")
+		String fail() {
+			throw new IllegalStateException("fails on purpose");
 		}
 
 		@GetMapping({ "/hello", "/internal/ping" })

@@ -67,6 +67,7 @@ final class RunningApp implements AutoCloseable {
 	/** @param headers extra header lines, each ending with CRLF */
 	Response get(int port, String rawPath, String headers) {
 		this.spans.reset();
+		this.context.getBeanProvider(HealthIndicators.Recorder.class).ifAvailable((recorder) -> recorder.started.clear());
 		try (Socket socket = new Socket("127.0.0.1", port)) {
 			OutputStream out = socket.getOutputStream();
 			out.write(("GET " + rawPath + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" + headers + "\r\n")
@@ -98,6 +99,11 @@ final class RunningApp implements AutoCloseable {
 		}
 		while (System.currentTimeMillis() < deadline);
 		return finished;
+	}
+
+	/** Names of the observations started since the last request (call after spans()). */
+	List<String> observations() {
+		return List.copyOf(this.context.getBean(HealthIndicators.Recorder.class).started);
 	}
 
 	static List<SpanData> serverSpans(List<SpanData> spans) {
