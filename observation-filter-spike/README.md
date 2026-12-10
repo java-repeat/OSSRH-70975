@@ -2,7 +2,7 @@
 
 Can an `ObservationPredicate` keep chosen URLs (health checks, scrapes, internal pings) out
 of HTTP server observations on both servlet and WebFlux? This spike answers that with code
-reading, the upstream issue history and 36 tests against real servers.
+reading, the upstream issue history and 38 tests against real servers.
 
 Verified against Spring Boot 4.2.0, Spring Framework 7.1.0, Spring Security 7.2.0,
 Micrometer 1.18.0, Micrometer Tracing 1.8.0, OpenTelemetry SDK 1.68.0, Tomcat 11.0.27 and
@@ -123,6 +123,32 @@ Two options came up and were not built:
 | U4 | Servlet, health indicator that runs work on Boot's task executor | leaks (`async.work`) unless `spring.task.execution.propagate-context=true`; then 0 |
 | U5 | WebFlux with `spring.reactor.context-propagation=auto` | **0 observations**: Spring Security, the blocking indicator on `boundedElastic`, and `WebClient` |
 | U6 | WebFlux with the default `limited` | everything except the server observation leaks, as 4 orphan traces: predicates cannot read the Reactor context |
+
+### Predicates only, without the filters?
+
+Partly. On **WebFlux**, the filter adds no coverage in these tests. The path predicate plus
+the guard on all children leaves nothing behind with `auto`, as does the marker. The
+WebFilter only buys precision: other disabled observations keep their children.
+
+On **servlet**, the request is already in Spring's `RequestContextHolder`:
+`RequestContextFilter` sets it ahead of Spring Security on REQUEST, ASYNC and ERROR
+dispatches, and `DispatcherServlet` sets it while endpoints and health indicators run.
+[`RequestHolderObservationPredicate`](src/main/java/spike/RequestHolderObservationPredicate.java)
+takes the request from there, decides on its path, and needs no filter of its own.
+
+| Servlet case | Request-holder predicate | Guard on all children | Request marker (filters) |
+|---|---|---|---|
+| Main port | nothing leaks | nothing leaks | nothing leaks |
+| ERROR dispatch | nothing leaks | Spring Security leaks | nothing leaks |
+| Management port | **Spring Security leaks** (no `RequestContextFilter` there); indicators suppressed | everything leaks | nothing leaks |
+| Executor thread, `propagate-context=true` | **leaks** (`RequestContextHolder` is not propagated) | suppressed | suppressed |
+| Other disabled observations (A → B → C) | unaffected | C dropped | unaffected |
+
+On servlet, the filters are needed only for Spring Security on a separate management port
+and for work on executor threads (`PredicateOnlyTests`). If neither applies, the
+request-holder predicate alone does the job. Propagating `RequestContextHolder` itself to
+other threads is not a fix: work that outlives the request would read a request object
+Tomcat has already recycled.
 
 ### What it needs, and what is left
 
@@ -248,9 +274,11 @@ Sampler mode only:
   the child guard, limited to name prefixes.
 - [`PathExclusionConfiguration`](src/main/java/spike/PathExclusionConfiguration.java) wires
   it up. Properties (spike names): `spike.observations.exclude-paths`,
-  `spike.observations.mode` (`predicate`, `suppress` or `sampler`) and
+  `spike.observations.mode` (`predicate`, `holder`, `suppress` or `sampler`) and
   `spike.observations.suppress-children-of-skipped`.
 - Suppress mode: see [How the request marker works](#how-the-request-marker-works).
+- Holder mode (servlet, predicate only):
+  [`RequestHolderObservationPredicate`](src/main/java/spike/RequestHolderObservationPredicate.java).
 
 Two things would help upstream; both are suggestions, and nothing has been posted:
 

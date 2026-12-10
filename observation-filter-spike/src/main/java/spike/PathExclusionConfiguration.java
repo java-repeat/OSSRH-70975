@@ -25,7 +25,7 @@ import org.springframework.core.env.Environment;
  * What a starter would auto-configure. Properties:
  * <pre>
  * spike.observations.exclude-paths: /actuator/**, /internal/**
- * spike.observations.mode: predicate | suppress | sampler   # default predicate
+ * spike.observations.mode: predicate | holder | suppress | sampler   # default predicate
  * spike.observations.suppress-children-of-skipped: spring.security.   # predicate mode; * for all
  * </pre>
  * Predicate mode drops the server observation (metrics and traces). Suppress mode drops
@@ -89,6 +89,18 @@ public class PathExclusionConfiguration {
 		@ConditionalOnWebApplication(type = Type.REACTIVE)
 		ReactivePathExclusionPredicate reactivePathExclusionPredicate(PathExclusions exclusions) {
 			return new ReactivePathExclusionPredicate(exclusions);
+		}
+
+	}
+
+	@Configuration(proxyBeanMethods = false)
+	@ConditionalOnProperty(name = "spike.observations.mode", havingValue = "holder")
+	@ConditionalOnWebApplication(type = Type.SERVLET)
+	static class HolderMode {
+
+		@Bean
+		RequestHolderObservationPredicate requestHolderObservationPredicate(PathExclusions exclusions) {
+			return new RequestHolderObservationPredicate(exclusions);
 		}
 
 	}
